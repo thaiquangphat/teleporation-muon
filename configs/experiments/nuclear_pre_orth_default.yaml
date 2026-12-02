@@ -1,0 +1,18 @@
+teleportation:
+  enabled: true
+  criterion: nuclear_pre_orth
+  score_scope: all_muon
+  candidates: 6
+  layer: all
+  low: 0.45
+  high: 1.55
+  schedule_mode: epoch
+  tele_batch: 1
+  tele_cons: 1
+  tele_opt: 1
+  tele_interval: 0
+  tele_start_step: 1
+  tele_limit_step: 0
+  tele_epoch_array:
+  - 1
+  - 6

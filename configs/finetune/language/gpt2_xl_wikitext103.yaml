@@ -1,0 +1,48 @@
+task: language
+mode: finetune
+output_dir: ./outputs/finetune/gpt2_xl_wikitext103
+model:
+  architecture: gpt2_custom
+  checkpoint: openai-community/gpt2-xl
+  tokenizer: openai-community/gpt2-xl
+  position_embedding: learned_ape
+dataset:
+  name: wikitext103
+  root: ./data/wt103
+  source: local
+  dataset_config: wikitext-103-raw-v1
+  block_size: 512
+  batch_size: 4
+  eval_batch_size: 4
+  num_workers: 2
+  train_fraction: 1.0
+training:
+  epochs: 1
+  max_steps: 20000
+  precision: bf16
+  device: cuda:0
+  gradient_checkpointing: true
+  gradient_accumulation_steps: 8
+finetuning:
+  method: full
+optimizer:
+  name: muon
+  lr: 0.0001
+  adam_lr: 5.0e-05
+  momentum: 0.9
+  nesterov: true
+  weight_decay: 0.01
+teleportation:
+  enabled: true
+  criterion: nuclear_pre_orth
+  candidates: 8
+  layer: all
+  low: 0.8
+  high: 1.2
+  schedule_mode: steps
+  tele_batch: 128
+  tele_cons: 16
+  tele_opt: 1
+  tele_interval: 500
+  tele_start_step: 501
+  tele_limit_step: 1000

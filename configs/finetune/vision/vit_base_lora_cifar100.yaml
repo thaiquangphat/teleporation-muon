@@ -1,0 +1,48 @@
+task: vision
+mode: finetune
+output_dir: ./outputs/finetune/vit_base_lora_cifar100
+model:
+  architecture: vit
+  checkpoint: google/vit-base-patch16-224-in21k
+  image_size: 224
+  num_labels: 100
+  ignore_mismatched_sizes: true
+dataset:
+  name: cifar100
+  root: ./data
+  batch_size: 128
+  eval_batch_size: 256
+  num_workers: 8
+training:
+  epochs: 20
+  precision: bf16
+  device: cuda:0
+finetuning:
+  method: lora
+  rank: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules:
+  - query
+  - key
+  - value
+optimizer:
+  name: adamw
+  lr: 0.0003
+  weight_decay: 0.01
+teleportation:
+  enabled: false
+  criterion: nuclear_pre_orth
+  schedule_mode: epoch
+  tele_batch: 1
+  tele_cons: 1
+  tele_opt: 1
+  tele_interval: 0
+  tele_start_step: 1
+  tele_limit_step: 0
+  tele_epoch_array:
+  - 1
+  - 6
+  low: 0.45
+  high: 1.55
+  candidates: 6

@@ -1,0 +1,53 @@
+task: language
+mode: scratch
+output_dir: ./outputs/scratch/gpt2_wikitext103
+model:
+  architecture: gpt2_custom
+  tokenizer: gpt2
+  position_embedding: rope
+  hidden_size: 128
+  num_hidden_layers: 16
+  num_attention_heads: 8
+  intermediate_size: 2048
+  max_position_embeddings: 256
+  activation: gelu
+  dropout: 0.1
+  attention_dropout: 0.0
+dataset:
+  name: wikitext103
+  root: ./data/wt103
+  source: local
+  dataset_config: wikitext-103-raw-v1
+  block_size: 256
+  batch_size: 96
+  eval_batch_size: 96
+  num_workers: 2
+  train_fraction: 1.0
+  data_seed: 42
+training:
+  epochs: 1
+  max_steps: 20000
+  precision: bf16
+  device: cuda:0
+  grad_clip: 0.0
+optimizer:
+  name: muon
+  lr: 0.002
+  adam_lr: 5.0e-05
+  momentum: 0.9
+  nesterov: true
+  weight_decay: 0.01
+teleportation:
+  enabled: false
+  criterion: nuclear_pre_orth
+  candidates: 8
+  layer: all
+  low: 0.8
+  high: 1.2
+  schedule_mode: steps
+  tele_batch: 128
+  tele_cons: 16
+  tele_opt: 1
+  tele_interval: 500
+  tele_start_step: 501
+  tele_limit_step: 1000

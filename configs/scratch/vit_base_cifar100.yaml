@@ -1,0 +1,63 @@
+task: vision
+mode: scratch
+output_dir: ./outputs/scratch/vit_base_cifar100
+model:
+  architecture: vit
+  position_embedding: rope
+  image_size: 32
+  patch_size: 4
+  num_channels: 3
+  hidden_size: 192
+  num_hidden_layers: 12
+  num_attention_heads: 3
+  intermediate_size: 768
+  num_labels: 100
+  hidden_act: relu
+  dropout: 0.0
+  attention_dropout: 0.0
+dataset:
+  name: cifar100
+  root: ./data
+  batch_size: 256
+  eval_batch_size: 256
+  num_workers: 8
+  padding: 4
+  mean:
+  - 0.5
+  - 0.5
+  - 0.5
+  std:
+  - 0.5
+  - 0.5
+  - 0.5
+training:
+  epochs: 30
+  max_steps: 0
+  precision: bf16
+  device: cuda:0
+  grad_clip: 0.0
+optimizer:
+  name: muon
+  lr: 0.01
+  adam_lr: 0.0003
+  momentum: 0.9
+  nesterov: true
+  weight_decay: 1.0e-05
+  adam_weight_decay: 1.0e-05
+teleportation:
+  enabled: false
+  criterion: nuclear_pre_orth
+  candidates: 6
+  layer: all
+  low: 0.45
+  high: 1.55
+  schedule_mode: epoch
+  tele_batch: 1
+  tele_cons: 1
+  tele_opt: 1
+  tele_interval: 0
+  tele_start_step: 1
+  tele_limit_step: 0
+  tele_epoch_array:
+  - 1
+  - 6

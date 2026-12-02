@@ -8,3 +8,7 @@ numpy
 typing_extensions
 wandb>=0.17.0
 PyYAML>=6.0.0
+peft>=0.13.0
+safetensors>=0.4.0
+scipy>=1.10.0
+datasets>=2.19.0

@@ -1,0 +1,46 @@
+task: vision
+mode: finetune
+output_dir: ./outputs/finetune/dinov2_large_flowers102
+model:
+  architecture: dinov2
+  checkpoint: facebook/dinov2-large
+  image_size: 518
+  num_labels: 102
+  ignore_mismatched_sizes: true
+dataset:
+  name: flowers102
+  root: ./data/flowers102
+  batch_size: 16
+  eval_batch_size: 32
+  num_workers: 8
+training:
+  epochs: 20
+  precision: bf16
+  device: cuda:0
+  gradient_checkpointing: true
+finetuning:
+  method: full
+optimizer:
+  name: muon
+  lr: 5.0e-05
+  adam_lr: 0.0001
+  momentum: 0.9
+  nesterov: true
+  weight_decay: 0.0001
+teleportation:
+  enabled: true
+  criterion: nuclear_pre_orth
+  candidates: 6
+  layer: all
+  low: 0.45
+  high: 1.55
+  schedule_mode: epoch
+  tele_batch: 1
+  tele_cons: 1
+  tele_opt: 1
+  tele_interval: 0
+  tele_start_step: 1
+  tele_limit_step: 0
+  tele_epoch_array:
+  - 1
+  - 6

@@ -1,0 +1,63 @@
+task: vision
+student_mode: scratch
+output_dir: ./outputs/distillation/vit_large_to_base
+teacher:
+  model:
+    architecture: vit
+    checkpoint: google/vit-large-patch16-224-in21k
+    image_size: 224
+    num_labels: 1000
+    ignore_mismatched_sizes: true
+    dtype: bf16
+    weights_path: ./outputs/finetune/vit_large_imagenet21k_to_1k/best.pt
+student:
+  model:
+    architecture: vit
+    position_embedding: rope
+    image_size: 224
+    patch_size: 16
+    num_channels: 3
+    hidden_size: 768
+    num_hidden_layers: 12
+    num_attention_heads: 12
+    intermediate_size: 3072
+    num_labels: 1000
+    hidden_act: gelu
+dataset:
+  name: imagenet
+  root: ./data/imagenet
+  batch_size: 64
+  eval_batch_size: 64
+  num_workers: 8
+training:
+  epochs: 30
+  max_steps: 0
+  precision: bf16
+  device: cuda:0
+optimizer:
+  name: muon
+  lr: 0.0001
+  adam_lr: 0.0001
+  momentum: 0.9
+  nesterov: true
+  weight_decay: 0.0001
+distillation:
+  temperature: 2.0
+  hard_label_weight: 0.5
+teleportation:
+  enabled: true
+  criterion: nuclear_pre_orth
+  candidates: 6
+  layer: all
+  low: 0.45
+  high: 1.55
+  schedule_mode: epoch
+  tele_batch: 4
+  tele_cons: 4
+  tele_opt: 1
+  tele_interval: 0
+  tele_start_step: 1
+  tele_limit_step: 0
+  tele_epoch_array:
+  - 1
+  - 6

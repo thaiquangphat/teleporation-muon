@@ -1,0 +1,51 @@
+task: language
+student_mode: finetune
+output_dir: ./outputs/distillation/qwen8b_to_4b
+teacher:
+  model:
+    architecture: qwen3
+    checkpoint: Qwen/Qwen3-8B-Base
+    tokenizer: Qwen/Qwen3-8B-Base
+    dtype: bf16
+student:
+  model:
+    architecture: qwen3
+    checkpoint: Qwen/Qwen3-4B-Base
+    tokenizer: Qwen/Qwen3-4B-Base
+    dtype: bf16
+dataset:
+  name: wikitext103
+  root: ./data/wt103
+  source: local
+  block_size: 512
+  batch_size: 1
+  eval_batch_size: 1
+  num_workers: 2
+  train_fraction: 1.0
+training:
+  epochs: 1
+  max_steps: 20000
+  precision: bf16
+  device: cuda:0
+  gradient_checkpointing: true
+  gradient_accumulation_steps: 16
+optimizer:
+  name: adamw
+  lr: 0.0001
+  weight_decay: 0.01
+distillation:
+  temperature: 2.0
+  hard_label_weight: 0.25
+teleportation:
+  enabled: false
+  criterion: nuclear_pre_orth
+  schedule_mode: steps
+  tele_batch: 128
+  tele_cons: 16
+  tele_opt: 1
+  tele_interval: 500
+  tele_start_step: 501
+  tele_limit_step: 1000
+  low: 0.8
+  high: 1.2
+  candidates: 8
