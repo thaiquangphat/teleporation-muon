@@ -213,6 +213,20 @@ class GPT2SelfAttention(nn.Module):
                 is_causal=False,
             )
 
+        if getattr(self, "nds_eager_attention", False):
+            # Explicit softmax attention is used only during NDS HVP evaluation;
+            # it avoids fused SDPA kernels that may not support double backward.
+            logits = torch.matmul(query_for_attention.float(), key.float().transpose(-1, -2))
+            logits = logits / math.sqrt(self.head_dim)
+            causal = torch.ones(seq_len, seq_len, device=hidden_states.device, dtype=torch.bool).tril()
+            allowed = causal.view(1, 1, seq_len, seq_len)
+            if attention_mask is not None:
+                allowed = allowed & attention_mask.to(torch.bool).view(batch_size, 1, 1, seq_len)
+            logits = logits.masked_fill(~allowed, torch.finfo(logits.dtype).min)
+            probabilities = torch.softmax(logits, dim=-1).to(value.dtype)
+            if dropout_p:
+                probabilities = F.dropout(probabilities, p=dropout_p, training=self.training)
+            context = torch.matmul(probabilities, value)
         context = context.transpose(1, 2).contiguous().view(
             batch_size, seq_len, self.n_head * self.head_dim
         )
@@ -525,3 +539,141 @@ class GPT2LMForCausalLM(nn.Module):
         result = asdict(self.config)
         result["position_embedding"] = self.position_embedding
         return result
+
+
+# ---------------------------------------------------------------------------
+# Hugging Face Llama 3.2 / Qwen2.5 backbones (randomly initialized by default)
+# ---------------------------------------------------------------------------
+
+from types import SimpleNamespace
+
+MODEL_PRESETS = {
+    "llama3.2-1b": "meta-llama/Llama-3.2-1B",
+    "llama3.2-3b": "meta-llama/Llama-3.2-3B",
+    "llama-3.2-1b": "meta-llama/Llama-3.2-1B",
+    "llama-3.2-3b": "meta-llama/Llama-3.2-3B",
+    "llama3.2": "meta-llama/Llama-3.2-1B",
+    "qwen2.5-0.5b": "Qwen/Qwen2.5-0.5B",
+    "qwen2.5-1.5b": "Qwen/Qwen2.5-1.5B",
+    "qwen2.5-3b": "Qwen/Qwen2.5-3B",
+}
+
+
+def resolve_model_name(model_name: str) -> str:
+    """Resolve a convenient model alias to its Hugging Face repository ID."""
+    key = str(model_name).strip().lower()
+    return MODEL_PRESETS.get(key, str(model_name).strip())
+
+
+def is_hf_decoder_name(model_name: str) -> bool:
+    resolved = resolve_model_name(model_name).lower()
+    return resolved.startswith(("meta-llama/llama-3.2-", "qwen/qwen2.5-"))
+
+
+class HFCausalLMAdapter(nn.Module):
+    """Small adapter giving HF Llama/Qwen the interface used by this LM code.
+
+    ``AutoModelForCausalLM.from_config`` is used for scratch initialization.
+    The tokenizer/config may be downloaded, but model weights are not loaded.
+    """
+
+    def __init__(self, hf_model: nn.Module, hf_config: Any, model_name: str):
+        super().__init__()
+        self.hf_model = hf_model
+        self.hf_config = hf_config
+        self.model_name = str(model_name)
+        self.position_embedding = "rope"
+        hidden = int(hf_config.hidden_size)
+        heads = int(hf_config.num_attention_heads)
+        kv_heads = int(getattr(hf_config, "num_key_value_heads", heads))
+        head_dim_value = getattr(hf_config, "head_dim", None)
+        head_dim = int(head_dim_value if head_dim_value is not None else hidden // heads)
+        self.config = SimpleNamespace(
+            vocab_size=int(hf_config.vocab_size),
+            n_positions=int(getattr(hf_config, "max_position_embeddings", 2048)),
+            n_embd=hidden,
+            n_layer=int(hf_config.num_hidden_layers),
+            n_head=heads,
+            n_kv_head=kv_heads,
+            head_dim=head_dim,
+            n_inner=int(getattr(hf_config, "intermediate_size", 4 * hidden)),
+            activation_function=str(getattr(hf_config, "hidden_act", "silu")),
+            model_type=str(getattr(hf_config, "model_type", "unknown")),
+        )
+
+    def forward(self, input_ids, attention_mask=None, position_ids=None, **kwargs):
+        return self.hf_model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            use_cache=False,
+            return_dict=True,
+        )
+
+    def config_dict(self) -> dict[str, Any]:
+        config = self.hf_config.to_dict() if hasattr(self.hf_config, "to_dict") else vars(self.hf_config)
+        return {"model_name": self.model_name, "model_type": self.config.model_type,
+                "position_embedding": "rope", "hf_config": config}
+
+    def gradient_checkpointing_enable(self, **kwargs):
+        if hasattr(self.hf_model, "gradient_checkpointing_enable"):
+            return self.hf_model.gradient_checkpointing_enable(**kwargs)
+        raise RuntimeError("Gradient checkpointing is not supported by this Transformers model")
+
+
+def build_hf_causal_lm(
+    model_name: str,
+    cache_dir: Optional[str] = None,
+    pretrained_init: bool = False,
+    token: Optional[str] = None,
+    attn_implementation: str = "sdpa",
+) -> tuple[HFCausalLMAdapter, dict[str, Any]]:
+    """Build Llama 3.2 or Qwen2.5, randomly initialized unless requested otherwise."""
+    try:
+        from transformers import AutoConfig, AutoModelForCausalLM
+    except ImportError as exc:  # pragma: no cover
+        raise ImportError("Llama/Qwen support requires transformers>=4.45. Install it with pip.") from exc
+
+    resolved = resolve_model_name(model_name)
+    common = {"cache_dir": cache_dir}
+    if token:
+        common["token"] = token
+    if pretrained_init:
+        try:
+            hf_model = AutoModelForCausalLM.from_pretrained(
+                resolved, **common, torch_dtype="auto", attn_implementation=attn_implementation
+            )
+        except TypeError:  # older Transformers releases
+            hf_model = AutoModelForCausalLM.from_pretrained(
+                resolved, **common, torch_dtype="auto"
+            )
+            if hasattr(hf_model.config, "_attn_implementation"):
+                hf_model.config._attn_implementation = attn_implementation
+        hf_config = hf_model.config
+        report = {
+            "checkpoint": resolved,
+            "initialization": "pretrained",
+            "pretrained_weights_loaded": True,
+        }
+    else:
+        hf_config = AutoConfig.from_pretrained(resolved, **common)
+        hf_config.use_cache = False
+        # The standard LM path uses SDPA for fast training. The NDS variant
+        # explicitly requests eager attention because its score needs HVPs.
+        try:
+            hf_model = AutoModelForCausalLM.from_config(
+                hf_config, attn_implementation=attn_implementation
+            )
+        except TypeError:  # older Transformers releases
+            hf_model = AutoModelForCausalLM.from_config(hf_config)
+            if hasattr(hf_model.config, "_attn_implementation"):
+                hf_model.config._attn_implementation = attn_implementation
+        report = {
+            "checkpoint": resolved,
+            "initialization": "scratch_from_config",
+            "pretrained_weights_loaded": False,
+            "note": "HF architecture/config and tokenizer; model parameters randomly initialized.",
+        }
+    if hasattr(hf_model.config, "use_cache"):
+        hf_model.config.use_cache = False
+    return HFCausalLMAdapter(hf_model, hf_config, resolved), report

@@ -21,7 +21,7 @@ import yaml
 from tqdm import tqdm
 
 from datamodule import get_wikitext_dataloaders
-from model import GPT2LMConfig, GPT2LMForCausalLM
+from model import GPT2LMConfig, GPT2LMForCausalLM, build_hf_causal_lm, is_hf_decoder_name, resolve_model_name
 from teleport import create_lm_muon_optimizer, generate_tele_scheduler, try_teleportation
 
 
@@ -50,7 +50,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dataset-source", type=str, default="local", choices=["local", "huggingface"])
     parser.add_argument("--cache-dir", type=str, default=None)
     parser.add_argument("--dataset-config", type=str, default="wikitext-103-raw-v1")
-    parser.add_argument("--model-name", type=str, default="gpt2", help="Tokenizer source; model weights are scratch-initialized by default.")
+    parser.add_argument("--model-name", type=str, default="gpt2", help="gpt2, llama3.2-1b/3b, qwen2.5-0.5b/1.5b/3b, or a compatible HF model ID. HF weights are random by default.")
     parser.add_argument(
         "--position-embedding", type=str, default="sinusoidal_ape",
         choices=["ape", "learned", "learnable", "learned_ape", "sinusoidal_ape", "rope"],
@@ -67,7 +67,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--layer-norm-epsilon", type=float, default=1e-5)
     parser.add_argument(
         "--pretrained-init", action="store_true",
-        help="Initialize from a compatible Hugging Face GPT-2 checkpoint; otherwise train from scratch.",
+        help="Load pretrained HF weights. Without this flag, GPT-2/Llama/Qwen parameters are randomly initialized.",
     )
     parser.add_argument("--block-size", type=int, default=512)
     parser.add_argument("--batch-size", type=int, default=4)
@@ -94,6 +94,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-train-batches", type=int, default=0, help="Optional cap per data pass; 0 uses the full training loader")
     parser.add_argument("--max-eval-batches", type=int, default=0, help="Optional cap per evaluation; 0 uses the full split")
     parser.add_argument("--amp-dtype", type=str, default="none", choices=["none", "bfloat16"])
+    parser.add_argument("--gradient-checkpointing", action="store_true", help="Trade compute for activation memory (recommended for 3B models).")
 
     parser.add_argument("--opt", type=str, default="muon", choices=["muon", "adamw"])
     parser.add_argument("--lr", type=float, default=0.002, help="Muon LR; used as AdamW LR when --opt=adamw")
@@ -176,7 +177,7 @@ def load_wandb_settings(args: argparse.Namespace) -> tuple[str, Optional[str], s
     if mode not in {"online", "offline", "disabled"}:
         raise ValueError("W&B mode must be online, offline, or disabled")
     if not project and mode == "disabled":
-        project = "muon-teleportation-wikitext-gpt2"
+        project = "muon-teleportation-wikitext-lm"
     if not project:
         raise ValueError("Set project in wandb.yaml, WANDB_PROJECT, or --wandb-project")
     if mode == "online" and not api_key:
@@ -208,63 +209,52 @@ def build_model(
     args: argparse.Namespace,
     tokenizer,
     device: torch.device,
-) -> tuple[GPT2LMForCausalLM, dict[str, object]]:
-    """Construct the configurable LM, following ViT's build_model pattern."""
-    if args.pretrained_init:
-        model, report = GPT2LMForCausalLM.from_pretrained(
-            model_name=args.model_name,
-            position_embedding=args.position_embedding,
-            cache_dir=args.cache_dir,
+) -> tuple[nn.Module, dict[str, object]]:
+    """Construct GPT-2 custom, Llama 3.2, or Qwen2.5 architecture."""
+    if is_hf_decoder_name(args.model_name):
+        if args.position_embedding != "rope":
+            warnings.warn("Llama 3.2 and Qwen2.5 require RoPE; overriding --position-embedding to rope.", stacklevel=2)
+            args.position_embedding = "rope"
+        model, report = build_hf_causal_lm(
+            model_name=args.model_name, cache_dir=args.cache_dir,
+            pretrained_init=bool(args.pretrained_init),
         )
-        expected = (
-            int(args.d_model),
-            int(args.num_hidden_layers),
-            int(args.num_heads),
-            int(args.intermediate_size),
-        )
-        actual = (
-            int(model.config.n_embd),
-            int(model.config.n_layer),
-            int(model.config.n_head),
-            int(model.config.n_inner or 4 * model.config.n_embd),
-        )
-        if expected != actual:
-            raise ValueError(
-                "--pretrained-init requires model dimensions matching the checkpoint. "
-                f"Requested (d_model, layers, heads, inner)={expected}; checkpoint has {actual}."
-            )
         if len(tokenizer) != model.config.vocab_size:
             raise ValueError(
-                f"Tokenizer vocabulary ({len(tokenizer)}) does not match checkpoint "
-                f"vocabulary ({model.config.vocab_size})."
+                f"Tokenizer vocabulary ({len(tokenizer)}) does not match {model.model_name} "
+                f"vocabulary ({model.config.vocab_size}). Use the model's matching tokenizer."
             )
     else:
-        config = GPT2LMConfig(
-            vocab_size=len(tokenizer),
-            n_positions=int(args.max_position_embeddings),
-            n_embd=int(args.d_model),
-            n_layer=int(args.num_hidden_layers),
-            n_head=int(args.num_heads),
-            n_inner=int(args.intermediate_size),
-            embd_pdrop=float(args.dropout),
-            attn_pdrop=float(args.attention_dropout),
-            resid_pdrop=float(args.dropout),
-            layer_norm_epsilon=float(args.layer_norm_epsilon),
-            activation_function=str(args.activation),
-        )
-        model = GPT2LMForCausalLM(config, position_embedding=args.position_embedding)
-        report = {
-            "checkpoint": None,
-            "pretrained_weights_loaded": False,
-            "initialization": "scratch",
-        }
+        if args.pretrained_init:
+            model, report = GPT2LMForCausalLM.from_pretrained(
+                model_name=resolve_model_name(args.model_name),
+                position_embedding=args.position_embedding, cache_dir=args.cache_dir,
+            )
+            expected = (int(args.d_model), int(args.num_hidden_layers),
+                        int(args.num_heads), int(args.intermediate_size))
+            actual = (int(model.config.n_embd), int(model.config.n_layer),
+                      int(model.config.n_head), int(model.config.n_inner or 4 * model.config.n_embd))
+            if expected != actual:
+                raise ValueError(f"--pretrained-init dimensions mismatch: requested {expected}, checkpoint {actual}.")
+            if len(tokenizer) != model.config.vocab_size:
+                raise ValueError("Tokenizer vocabulary does not match GPT-2 checkpoint vocabulary.")
+        else:
+            config = GPT2LMConfig(
+                vocab_size=len(tokenizer), n_positions=int(args.max_position_embeddings),
+                n_embd=int(args.d_model), n_layer=int(args.num_hidden_layers),
+                n_head=int(args.num_heads), n_inner=int(args.intermediate_size),
+                embd_pdrop=float(args.dropout), attn_pdrop=float(args.attention_dropout),
+                resid_pdrop=float(args.dropout), layer_norm_epsilon=float(args.layer_norm_epsilon),
+                activation_function=str(args.activation),
+            )
+            model = GPT2LMForCausalLM(config, position_embedding=args.position_embedding)
+            report = {"checkpoint": None, "pretrained_weights_loaded": False, "initialization": "scratch"}
     if args.block_size > model.config.n_positions:
         raise ValueError(
             f"block_size={args.block_size} exceeds configured context length "
-            f"n_positions={model.config.n_positions}"
+            f"{model.config.n_positions}"
         )
     return model.to(device), report
-
 
 def build_run_name(args: argparse.Namespace) -> str:
     model_tag = args.model_name.replace("/", "-")
@@ -429,9 +419,10 @@ def main() -> None:
     set_seed(args.seed)
     device = torch.device(args.devices if torch.cuda.is_available() else "cpu")
 
+    tokenizer_name = resolve_model_name(args.model_name)
     train_loader, val_loader, test_loader, tokenizer, data_sizes = get_wikitext_dataloaders(
         dataset_config=args.dataset_config,
-        model_name=args.model_name,
+        model_name=tokenizer_name,
         block_size=args.block_size,
         batch_size=args.batch_size,
         eval_batch_size=args.eval_batch_size,
@@ -475,6 +466,10 @@ def main() -> None:
     os.makedirs(save_dir, exist_ok=True)
 
     model, load_report = build_model(args, tokenizer, device)
+    if args.gradient_checkpointing:
+        if not hasattr(model, "gradient_checkpointing_enable"):
+            raise ValueError("Gradient checkpointing is currently supported for Llama/Qwen HF backbones only.")
+        model.gradient_checkpointing_enable()
     optimizer = build_optimizer(model, args)
     base_lrs = [float(group["lr"]) for group in optimizer.param_groups]
     if args.lr_scheduler == "plateau":
@@ -497,8 +492,11 @@ def main() -> None:
     print("Tokenizer:", args.model_name)
     print("Initialization:", load_report)
     print("Model parameters:", sum(p.numel() for p in model.parameters()))
-    print("Model width/layers/heads/FFN:", model.config.n_embd, model.config.n_layer, model.config.n_head, model.config.n_inner)
-    print("Activation/dropout/attention dropout:", model.config.activation_function, model.config.resid_pdrop, model.config.attn_pdrop)
+    print("Architecture:", getattr(model.config, "model_type", "gpt2-custom"))
+    print("Model width/layers/query-heads/KV-heads/FFN:", model.config.n_embd, model.config.n_layer, model.config.n_head, getattr(model.config, "n_kv_head", model.config.n_head), model.config.n_inner)
+    print("Activation:", model.config.activation_function)
+    if args.gradient_checkpointing:
+        print("Gradient checkpointing: enabled")
     print("Train/validation/test sizes:", data_sizes)
     print("Effective train tokens:", selected_train_tokens)
     print("Train fraction:", args.train_fraction)

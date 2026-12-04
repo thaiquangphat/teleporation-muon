@@ -317,8 +317,15 @@ def gen_mlp_inv_matrix(
     return gen_mlp_permutation(dim)
 
 
+def is_hf_decoder(model: nn.Module) -> bool:
+    return hasattr(model, "hf_model") and hasattr(model.hf_model, "model")
+
+
 def attention_blocks(model: nn.Module, tele_layer: str) -> List[nn.Module]:
-    layers = list(model.transformer.h)
+    if is_hf_decoder(model):
+        layers = list(model.hf_model.model.layers)
+    else:
+        layers = list(model.transformer.h)
     if not layers:
         raise ValueError("The LM model has no transformer blocks")
     if tele_layer == "all":
@@ -331,11 +338,59 @@ def attention_blocks(model: nn.Module, tele_layer: str) -> List[nn.Module]:
 
 
 def qk_linear_modules(model: nn.Module, tele_layer: str) -> List[Tuple[nn.Linear, nn.Linear]]:
-    return [
-        (block.attn.query, block.attn.key)
-        for block in attention_blocks(model, tele_layer)
-    ]
+    pairs = []
+    for block in attention_blocks(model, tele_layer):
+        if is_hf_decoder(model):
+            attention = block.self_attn
+            pairs.append((attention.q_proj, attention.k_proj))
+        else:
+            pairs.append((block.attn.query, block.attn.key))
+    return pairs
 
+
+def _hf_rope_gqa_matrices(
+    n_query_heads: int, n_kv_heads: int, head_dim: int,
+    low: float, high: float, tele_sign: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build exact GQA-compatible transforms for HF rotate_half RoPE.
+
+    Each KV head and its query-head group share a single map. The map is a
+    scaled rotation on coordinate pairs (i, i + head_dim/2), which commutes
+    with Llama/Qwen's split-half RoPE implementation.
+    """
+    if head_dim % 2:
+        raise ValueError(f"RoPE head dimension must be even, got {head_dim}")
+    if n_query_heads % n_kv_heads:
+        raise ValueError("num_attention_heads must be divisible by num_key_value_heads")
+    group_size = n_query_heads // n_kv_heads
+    kv_mats, kv_invs = [], []
+    half = head_dim // 2
+    for _ in range(n_kv_heads):
+        mat = torch.zeros(head_dim, head_dim, dtype=torch.float32)
+        inv = torch.zeros_like(mat)
+        theta = torch.rand(half, dtype=torch.float32) * (2.0 * torch.pi)
+        rho = torch.rand(half, dtype=torch.float32) * (high - low) + low
+        if int(tele_sign) == 1:
+            rho *= (torch.randint(0, 2, (half,), dtype=torch.int64).float() * 2.0 - 1.0)
+        for i in range(half):
+            j = i + half
+            c, sn, r = torch.cos(theta[i]), torch.sin(theta[i]), rho[i]
+            mat[i, i] = r * c
+            mat[i, j] = -r * sn
+            mat[j, i] = r * sn
+            mat[j, j] = r * c
+            ri = 1.0 / r
+            inv[i, i] = ri * c
+            inv[i, j] = ri * sn
+            inv[j, i] = -ri * sn
+            inv[j, j] = ri * c
+        kv_mats.append(mat)
+        kv_invs.append(inv)
+    mq = _block_diag([kv_mats[kv] for kv in range(n_kv_heads) for _ in range(group_size)])
+    mqi = _block_diag([kv_invs[kv] for kv in range(n_kv_heads) for _ in range(group_size)])
+    mk = _block_diag(kv_mats)
+    mki = _block_diag(kv_invs)
+    return mq, mqi, mk, mki
 
 def _matrix_scale_summary(matrix: Optional[torch.Tensor]) -> List[float]:
     if matrix is None:
@@ -351,18 +406,33 @@ def generate_symmetry_candidates(
     count: int,
     seed: int,
 ) -> List[Dict[str, Any]]:
-    """Generate identity plus candidates using the same conventions as ViT."""
+    """Generate identity plus Q/K candidates for GPT-2, Llama 3.2, or Qwen2.5."""
     validate_bounds(low, high)
     use_attention = bool(getattr(args, "tele_att", 1))
     use_mlp = bool(getattr(args, "tele_mlp", 0))
     if not use_attention and not use_mlp:
         raise ValueError("Enable --tele-att 1 and/or --tele-mlp 1")
+    hf_model = is_hf_decoder(model)
+    if hf_model and use_mlp:
+        raise ValueError(
+            "MLP teleportation is currently implemented only for the custom GPT-2 model; "
+            "use --tele-mlp 0 for Llama/Qwen."
+        )
 
     config = model.config
-    n_head = int(config.n_head)
-    d_head = int(config.n_embd // config.n_head)
-    mlp_dim = int(model.transformer.h[0].mlp.c_fc.out_features)
-    use_rope = model.position_embedding == "rope"
+    if hf_model:
+        n_head = int(config.n_head)
+        n_kv_head = int(config.n_kv_head)
+        d_head = int(config.head_dim)
+        mlp_dim = int(config.n_inner)
+        use_rope = True
+    else:
+        n_head = int(config.n_head)
+        n_kv_head = n_head
+        d_head = int(config.n_embd // config.n_head)
+        mlp_dim = int(model.transformer.h[0].mlp.c_fc.out_features)
+        use_rope = model.position_embedding == "rope"
+
     original_rng = capture_rng_state()
     candidates: List[Dict[str, Any]] = []
     try:
@@ -370,24 +440,35 @@ def generate_symmetry_candidates(
         for index in range(max(0, int(count))):
             candidate: Dict[str, Any] = {
                 "identity": index == 0,
-                "M_att": None,
-                "M_att_inv": None,
-                "M_mlp": None,
-                "M_mlp_inv": None,
+                "M_att": None, "M_att_inv": None,
+                "M_key": None, "M_key_inv": None,
+                "M_mlp": None, "M_mlp_inv": None,
             }
             if use_attention:
                 if index == 0:
-                    matrix = torch.eye(config.n_embd, dtype=torch.float32)
-                    inverse = matrix.clone()
+                    q_dim = n_head * d_head
+                    k_dim = n_kv_head * d_head
+                    mq = torch.eye(q_dim, dtype=torch.float32)
+                    mqi = mq.clone()
+                    mk = torch.eye(k_dim, dtype=torch.float32)
+                    mki = mk.clone()
+                elif hf_model:
+                    mq, mqi, mk, mki = _hf_rope_gqa_matrices(
+                        n_head, n_kv_head, d_head, low, high,
+                        int(getattr(args, "tele_sign", 0)),
+                    )
                 elif use_rope:
-                    matrix, inverse = gen_rope_inv_matrix(
+                    mq, mqi = gen_rope_inv_matrix(
                         n_head, d_head, high, low, int(getattr(args, "tele_sign", 0))
                     )
+                    mk, mki = mq, mqi
                 else:
-                    matrix, inverse = gen_ape_inv_matrix(
+                    mq, mqi = gen_ape_inv_matrix(
                         n_head, d_head, high, low, int(getattr(args, "tele_sign", 0))
                     )
-                candidate["M_att"], candidate["M_att_inv"] = matrix, inverse
+                    mk, mki = mq, mqi
+                candidate["M_att"], candidate["M_att_inv"] = mq, mqi
+                candidate["M_key"], candidate["M_key_inv"] = mk, mki
 
             if use_mlp:
                 if index == 0:
@@ -395,23 +476,22 @@ def generate_symmetry_candidates(
                     inverse = matrix.clone()
                 else:
                     matrix, inverse = gen_mlp_inv_matrix(
-                        mlp_dim,
-                        high,
-                        low,
-                        config.activation_function,
+                        mlp_dim, high, low, config.activation_function,
                     )
                 candidate["M_mlp"], candidate["M_mlp_inv"] = matrix, inverse
 
             candidate["attention_scale_summary"] = _matrix_scale_summary(candidate["M_att"])
             candidate["mlp_scale_summary"] = _matrix_scale_summary(candidate["M_mlp"])
             candidate["scale_summary"] = (
-                candidate["attention_scale_summary"] if use_attention
-                else candidate["mlp_scale_summary"]
+                candidate["attention_scale_summary"] if use_attention else candidate["mlp_scale_summary"]
             )
-            all_scales = candidate["attention_scale_summary"] + candidate["mlp_scale_summary"]
-            candidate["scale_min"] = min(all_scales) if all_scales else 1.0
-            candidate["scale_max"] = max(all_scales) if all_scales else 1.0
-            candidate["transform_type"] = "gpt2_rope_block" if use_rope else "gpt2_ape_monomial"
+            scales = candidate["attention_scale_summary"] + candidate["mlp_scale_summary"]
+            candidate["scale_min"] = min(scales) if scales else 1.0
+            candidate["scale_max"] = max(scales) if scales else 1.0
+            candidate["transform_type"] = (
+                "hf_gqa_rope_commuting" if hf_model else
+                ("gpt2_rope_block" if use_rope else "gpt2_ape_monomial")
+            )
             candidates.append(candidate)
     finally:
         restore_rng_state(original_rng)
@@ -420,32 +500,32 @@ def generate_symmetry_candidates(
         raise ValueError("At least one candidate (identity) is required")
     return candidates
 
-
 def teleportation_att(
     model: nn.Module,
     matrix: torch.Tensor,
     matrix_inv: torch.Tensor,
     tele_layer: str,
+    key_matrix: Optional[torch.Tensor] = None,
+    key_matrix_inv: Optional[torch.Tensor] = None,
 ) -> None:
-    """Apply the ViT-style Q/K symmetry to separate causal-LM projections.
-
-    V and the attention output projection intentionally remain unchanged,
-    matching the current ViT implementation and the author's reference code.
-    """
+    """Apply Q'=M_Q Q and K'=M_K^{-T} K, preserving causal attention."""
+    key_matrix = matrix if key_matrix is None else key_matrix
+    key_matrix_inv = matrix_inv if key_matrix_inv is None else key_matrix_inv
     for query, key in qk_linear_modules(model, tele_layer):
-        transform = matrix.to(device=query.weight.device, dtype=query.weight.dtype)
-        inverse = matrix_inv.to(device=key.weight.device, dtype=key.weight.dtype)
+        q_transform = matrix.to(device=query.weight.device, dtype=query.weight.dtype)
+        k_inverse = key_matrix_inv.to(device=key.weight.device, dtype=key.weight.dtype)
         with torch.no_grad():
-            query.weight.copy_(transform @ query.weight)
-            key.weight.copy_(inverse.mT @ key.weight)
+            query.weight.copy_(q_transform @ query.weight)
+            key.weight.copy_(k_inverse.mT @ key.weight)
             if query.bias is not None:
-                query.bias.copy_(transform @ query.bias)
+                query.bias.copy_(q_transform @ query.bias)
             if key.bias is not None:
-                key.bias.copy_(inverse.mT @ key.bias)
-
+                key.bias.copy_(k_inverse.mT @ key.bias)
 
 def teleportation_mlp(model: nn.Module, matrix: torch.Tensor, matrix_inv: torch.Tensor) -> None:
-    """Apply an activation-compatible hidden-unit symmetry to every MLP block."""
+    """Apply the custom GPT-2 activation-compatible hidden-unit symmetry."""
+    if is_hf_decoder(model):
+        raise ValueError("MLP teleportation is not enabled for Llama/Qwen backbones.")
     for block in model.transformer.h:
         fc = block.mlp.c_fc
         proj = block.mlp.c_proj
@@ -456,51 +536,44 @@ def teleportation_mlp(model: nn.Module, matrix: torch.Tensor, matrix_inv: torch.
             if fc.bias is not None:
                 fc.bias.copy_(transform @ fc.bias)
             proj.weight.copy_(proj.weight @ inverse)
-            # proj.bias is in the residual stream and is unchanged.
 
 
 def apply_symmetry_candidate(model: nn.Module, candidate: Dict[str, Any], args: Any) -> None:
     if bool(getattr(args, "tele_att", 1)):
-        teleportation_att(model, candidate["M_att"], candidate["M_att_inv"], args.tele_layer)
+        teleportation_att(
+            model, candidate["M_att"], candidate["M_att_inv"], args.tele_layer,
+            key_matrix=candidate.get("M_key"),
+            key_matrix_inv=candidate.get("M_key_inv"),
+        )
     if bool(getattr(args, "tele_mlp", 0)):
         teleportation_mlp(model, candidate["M_mlp"], candidate["M_mlp_inv"])
-
 
 def teleportation_parameter_items(
     model: nn.Module, args: Any
 ) -> List[Tuple[str, nn.Parameter]]:
-    """List all parameters whose coordinates are changed by the active symmetry."""
-    items: List[Tuple[str, nn.Parameter]] = []
+    """List parameters whose coordinate systems change under the candidate."""
+    name_by_id = {id(parameter): name for name, parameter in model.named_parameters()}
+    selected: List[nn.Parameter] = []
     if bool(getattr(args, "tele_att", 1)):
-        for name, parameter in model.named_parameters():
-            for layer_index, _block in enumerate(model.transformer.h):
-                if args.tele_layer == "first" and layer_index != 0:
-                    continue
-                if args.tele_layer == "last" and layer_index != len(model.transformer.h) - 1:
-                    continue
-                prefix = f"transformer.h.{layer_index}.attn."
-                if name in {
-                    prefix + "query.weight", prefix + "query.bias",
-                    prefix + "key.weight", prefix + "key.bias",
-                }:
-                    items.append((name, parameter))
+        for query, key in qk_linear_modules(model, args.tele_layer):
+            selected.extend([query.weight, key.weight])
+            if query.bias is not None:
+                selected.append(query.bias)
+            if key.bias is not None:
+                selected.append(key.bias)
     if bool(getattr(args, "tele_mlp", 0)):
-        for layer_index, _block in enumerate(model.transformer.h):
-            prefix = f"transformer.h.{layer_index}.mlp."
-            for suffix in ("c_fc.weight", "c_fc.bias", "c_proj.weight"):
-                name = prefix + suffix
-                parameter = dict(model.named_parameters()).get(name)
+        if is_hf_decoder(model):
+            raise ValueError("MLP teleportation is not implemented for Llama/Qwen.")
+        for block in attention_blocks(model, args.tele_layer):
+            for parameter in (block.mlp.c_fc.weight, block.mlp.c_fc.bias, block.mlp.c_proj.weight):
                 if parameter is not None:
-                    items.append((name, parameter))
-
-    unique: List[Tuple[str, nn.Parameter]] = []
-    seen = set()
-    for name, parameter in items:
+                    selected.append(parameter)
+    result, seen = [], set()
+    for parameter in selected:
         if id(parameter) not in seen:
-            unique.append((name, parameter))
+            result.append((name_by_id[id(parameter)], parameter))
             seen.add(id(parameter))
-    return unique
-
+    return result
 
 def teleportation_matrix_parameter_names(model: nn.Module, args: Any) -> set[str]:
     """Names of transformed matrix weights included in CSD candidate scoring."""
@@ -558,7 +631,10 @@ def create_lm_muon_optimizer(
     muon_parameters: List[nn.Parameter] = []
     adam_parameters: List[nn.Parameter] = []
     for name, parameter in model.named_parameters():
-        is_hidden_matrix = parameter.ndim >= 2 and name.startswith("transformer.h.")
+        is_hidden_matrix = parameter.ndim >= 2 and (name.startswith("transformer.h.") or (name.startswith("hf_model.model.layers.") and ".self_attn." not in name and ".mlp." not in name))
+        # Llama/Qwen attention and MLP block matrices are Muon parameters too.
+        if name.startswith("hf_model.model.layers.") and parameter.ndim >= 2:
+            is_hidden_matrix = True
         (muon_parameters if is_hidden_matrix else adam_parameters).append(parameter)
 
     if not muon_parameters:
@@ -596,36 +672,30 @@ def transport_teleportation_optimizer_state(
     candidate: Dict[str, Any],
     args: Any,
 ) -> None:
-    """Transport Muon EMA buffers and reset only affected Adam states.
-
-    For Q'=M Q and K'=M^{-T}K, gradient-like momentum transforms as
-    B_Q'=M^{-T}B_Q and B_K'=M B_K. MLP state follows the same covector rule.
-    """
+    """Transport Muon covector buffers; clear Adam bias state after Q/K changes."""
     if bool(candidate.get("identity", False)):
         return
-
     if bool(getattr(args, "tele_att", 1)):
-        matrix = candidate["M_att"]
-        matrix_inv = candidate["M_att_inv"]
+        matrix_q_inv = candidate["M_att_inv"]
+        matrix_k = candidate.get("M_key", candidate["M_att"])
         for query, key in qk_linear_modules(model, args.tele_layer):
-            _transform_momentum_left(optimizer, query.weight, matrix_inv.mT)
-            _transform_momentum_left(optimizer, key.weight, matrix)
+            _transform_momentum_left(optimizer, query.weight, matrix_q_inv.mT)
+            _transform_momentum_left(optimizer, key.weight, matrix_k)
             if query.bias is not None:
                 optimizer.state.pop(query.bias, None)
             if key.bias is not None:
                 optimizer.state.pop(key.bias, None)
-
     if bool(getattr(args, "tele_mlp", 0)):
+        if is_hf_decoder(model):
+            raise ValueError("MLP state transport is not implemented for Llama/Qwen.")
         matrix = candidate["M_mlp"]
         matrix_inv = candidate["M_mlp_inv"]
         for block in model.transformer.h:
-            fc = block.mlp.c_fc
-            proj = block.mlp.c_proj
+            fc, proj = block.mlp.c_fc, block.mlp.c_proj
             _transform_momentum_left(optimizer, fc.weight, matrix_inv.mT)
             _transform_momentum_right(optimizer, proj.weight, matrix.mT)
             if fc.bias is not None:
                 optimizer.state.pop(fc.bias, None)
-
 
 def _clone_optimizer_for_model(
     model_clone: nn.Module, optimizer: torch.optim.Optimizer
